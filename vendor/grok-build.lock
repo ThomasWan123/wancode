@@ -27,7 +27,7 @@
 #   不适用，改由 intentional-delta 模式验证（见接口草案 §10）。
 repo=https://github.com/xai-org/grok-build.git
 commit=dc46d96fa0460295cf96db86900530743d2197f5
-migration_audit_mode=version-only
+migration_audit_mode=equivalent
 declared_added_wancode_dependencies=semver
 #
 # 【dependency-delta · v0.20 W3】新增解析依赖
