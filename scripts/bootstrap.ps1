@@ -59,6 +59,12 @@ if (-not (Test-Path $engine)) {
   # with the policy supplied to both Git processes.
   git -c core.longpaths=true -c core.autocrlf=false clone --no-checkout $repo $engine
   if ($LASTEXITCODE -ne 0) { throw "clone 失败" }
+  # The pinned commit is not reachable from the remote default branch, so the
+  # clone above does not contain it and checkout fails with "reference is not
+  # a tree". Fetch that exact SHA before the single worktree materialization.
+  # Same fetch shape as scripts/migration_audit.ps1.
+  git -C $engine -c protocol.version=2 fetch --depth=1 --no-tags origin $commit
+  if ($LASTEXITCODE -ne 0) { throw "fetch $commit 失败" }
   Push-Location $engine
   git -c core.autocrlf=false -C $engine checkout --detach $commit
   if ($LASTEXITCODE -ne 0) { Pop-Location; throw "checkout $commit 失败" }

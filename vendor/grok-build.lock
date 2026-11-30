@@ -25,7 +25,7 @@
 #   实证：docs/evidence/v019-2c-fanout-probe.log（fan-out 污染六阶段）
 #   本批为有意行为变化：effective_tree_sha256 与 commit 变更，等价审计
 #   不适用，改由 intentional-delta 模式验证（见接口草案 §10）。
-repo=https://github.com/ThomasWan123/grok-build.git
+repo=https://github.com/xai-org/grok-build.git
 commit=dc46d96fa0460295cf96db86900530743d2197f5
 migration_audit_mode=version-only
 declared_added_wancode_dependencies=semver
