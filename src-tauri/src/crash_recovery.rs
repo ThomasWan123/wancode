@@ -883,29 +883,24 @@ mod marker_panic_binding_tests {
     fn a_new_panic_replaces_the_record_an_earlier_run_left_behind() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
-        let record = dir.path().join("panic.json");
-        write(&record, &panic_record_file("run-old"));
-        let markers = tempfile::tempdir().unwrap();
-        let marker = markers.path().join("marker.json");
-
-        let produced = panic_through_hook(dir.path(), "second crash");
-        write_marker_at(&marker, "s1", "D:/repo", false).unwrap();
-
-        let on_disk = read_json(&record).unwrap();
-        assert_eq!(produced["panic"]["message"], "second crash");
-        assert_eq!(
-            on_disk["panic"]["message"], "second crash",
-            "the stale record must be replaced, not left in place"
+        write(
+            &dir.path().join("panic.json"),
+            &panic_record_file("run-old"),
         );
-        assert_eq!(on_disk["runId"], run_id());
+
+        // 夹具返回的记录就是 panic 之后从同一路径读回的：旧记录没被盖住的话，
+        // 读到的还是 "capacity overflow"，夹具不会认领。此后不再重读这个
+        // 路径——并发失败的测试若恰好 panic，会经由同一个全局 hook 把它的
+        // 断言文案写进来（只发生在已经有测试失败的运行里）。
+        let produced = panic_through_hook(dir.path(), "second crash");
+
+        assert_eq!(produced["panic"]["message"], "second crash");
+        assert_eq!(produced["runId"], run_id());
         assert_eq!(
             std::fs::read_dir(dir.path()).unwrap().count(),
             1,
             "replacing must not leave the temp file behind"
         );
-        // 横幅读到的是新原因，而不是被旧记录顶掉之后退回"异常退出"。
-        let info = load_dirty_marker(&marker, &record).unwrap();
-        assert_eq!(info["panic"]["message"], "second crash");
     }
 
     #[test]
