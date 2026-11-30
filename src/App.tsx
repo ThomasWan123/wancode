@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { activateOnKeyboard } from "./accessibility";
-import { resolveCrashRecovery } from "./crashRecovery";
+import { parseCrashRecoveryInfo, resolveCrashRecovery, type CrashRecoveryInfo } from "./crashRecovery";
 import { engineDeadMessage, engineEventTargetsSession } from "./engineDead";
 import { createRefreshGuard, createRosterCoordinator } from "./sessionRoster";
 import { buildSuggestions } from "./homeSuggestions";
@@ -10,6 +10,7 @@ import { SettingsModal } from "./features/settings/SettingsModal";
 import { GitPanel } from "./features/git/GitPanel";
 import { Composer } from "./features/composer/Composer";
 import { Dialogs } from "./features/dialogs/Dialogs";
+import { CrashCause } from "./features/crash/CrashCause";
 import { Home } from "./features/home/Home";
 import { Workbench } from "./features/workbench/Workbench";
 import { PlanDocument } from "./features/plan/PlanDocument";
@@ -319,8 +320,9 @@ function App() {
   const [modelForm, setModelForm] = useState({ key: "", name: "", model: "", base_url: "", api_key: "" });
   // 首次运行向导：检测到零模型配置时弹出。step 1 = 配 Key，step 2 = 开工作区
   const [showOnboarding, setShowOnboarding] = useState(false);
-  // 上次异常退出的会话（崩溃恢复横幅）
-  const [crashInfo, setCrashInfo] = useState<{ sessionId: string; workspace: string } | null>(null);
+  // 上次异常退出的会话（崩溃恢复横幅）。panic 是后端 hook 落盘的崩溃原因，
+  // 只在后端确认它与这次异常退出同属一次进程运行时才带。
+  const [crashInfo, setCrashInfo] = useState<CrashRecoveryInfo | null>(null);
   const [quickPreset, setQuickPreset] = useState("");
   const [quickKey, setQuickKey] = useState("");
   const [quickBusy, setQuickBusy] = useState(false);
@@ -562,10 +564,8 @@ function App() {
       // 崩溃恢复：上次异常退出且有会话 → 出横幅，让用户选择恢复或忽略。
       // 不自动恢复——上次崩溃可能正是那个会话引起的。
       try {
-        const c = await invoke<any>("crash_recovery_info");
-        if (c?.sessionId) {
-          setCrashInfo({ sessionId: c.sessionId, workspace: c.workspace ?? "" });
-        }
+        const c = parseCrashRecoveryInfo(await invoke<unknown>("crash_recovery_info"));
+        if (c) setCrashInfo(c);
       } catch {
         /* 标记读取失败不影响启动 */
       }
@@ -2840,7 +2840,10 @@ function App() {
 
       {crashInfo && (
         <div className="crash-banner">
-          <span>{t.crashPrompt}</span>
+          <div className="crash-banner-text">
+            <span>{t.crashPrompt}</span>
+            <CrashCause panic={crashInfo.panic} label={t.crashCause} />
+          </div>
           <button
             onClick={async () => {
               const c = crashInfo;

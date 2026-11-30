@@ -2930,6 +2930,16 @@ button.session-item {
   font-size: 13px;
 }
 .crash-banner button { padding: 4px 12px; font-size: 12.5px; }
+/* 文案与原因行竖排；原因行单行截断，完整位置看 title。 */
+.crash-banner-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.crash-detail {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--warn);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
 /* ── v0.14 工作台（右侧第二栏；关闭即回单栏，布局零侵入） ───────── */
 .workbench {

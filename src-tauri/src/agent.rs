@@ -1530,6 +1530,9 @@ async fn start_inner_with_intent_and_workspace(
         cancel.cancel();
         return Err(anyhow!("CRASH_RECOVERY_MARKER_FAILED: {error}"));
     }
+    // 标记落盘之后立刻同步 panic 上下文：两者指向同一个会话，崩溃时
+    // panic hook 才能把原因归属到横幅要恢复的那个会话上。
+    crate::crash_recovery::set_panic_context(&session_id.0, &cwd.to_string_lossy());
     // #127-2 聊天目录链：同一世代快照 + config 文档，逐 option 出能力。
     // 配置读取/解析失败不阻止会话启动，但必须作为结构化诊断随
     // StartResult 返回——禁止 unwrap_or_default 静默降级为全员 unknown。
