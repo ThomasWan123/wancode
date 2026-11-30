@@ -29,6 +29,14 @@ describe("parseCrashRecoveryInfo", () => {
     expect(parseCrashRecoveryInfo({ sessionId: "s1", panic: { ...panic, message: 42 } })?.panic).toBeNull();
   });
 
+  // 空串同样丢弃：否则横幅上是一行"崩溃原因：: "。三个字段各验一次，
+  // 证明触发条件是"每个字段都非空"，不是只查了消息。
+  it("drops a record whose field is empty or whitespace", () => {
+    expect(parseCrashRecoveryInfo({ sessionId: "s1", panic: { ...panic, message: "" } })?.panic).toBeNull();
+    expect(parseCrashRecoveryInfo({ sessionId: "s1", panic: { ...panic, location: "  " } })?.panic).toBeNull();
+    expect(parseCrashRecoveryInfo({ sessionId: "s1", panic: { ...panic, thread: "" } })?.panic).toBeNull();
+  });
+
   it("returns null when there is no session to offer", () => {
     expect(parseCrashRecoveryInfo(null)).toBeNull();
     expect(parseCrashRecoveryInfo({ workspace: "D:/repo", panic })).toBeNull();

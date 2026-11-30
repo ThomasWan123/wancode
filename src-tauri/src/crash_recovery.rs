@@ -117,16 +117,22 @@ fn matching_panic_detail(
     if record.get("runId")?.as_str()? != run_id {
         return None;
     }
-    // 与前端 parseCrashRecoveryInfo 同一契约：三个字段都是字符串才算原因。
+    // 与前端 parseCrashRecoveryInfo 同一契约：三个字段都是**非空**字符串才算
+    // 原因。空串也算"没有内容"——放进去，横幅上就是一行"崩溃原因：: "。
     let panic = record.get("panic")?;
-    let message = panic.get("message")?.as_str()?;
-    let location = panic.get("location")?.as_str()?;
-    let thread = panic.get("thread")?.as_str()?;
+    let message = non_empty(panic.get("message")?.as_str()?)?;
+    let location = non_empty(panic.get("location")?.as_str()?)?;
+    let thread = non_empty(panic.get("thread")?.as_str()?)?;
     Some(serde_json::json!({
         "message": message,
         "location": location,
         "thread": thread,
     }))
+}
+
+/// 空串（或只有空白）视同缺失。
+fn non_empty(text: &str) -> Option<&str> {
+    (!text.trim().is_empty()).then_some(text)
 }
 
 fn acknowledge_marker_and_panic(marker_path: &Path, panic_path: &Path) -> Result<(), String> {
@@ -212,19 +218,48 @@ fn panic_record(
     let location = info
         .location()
         .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .filter(|location| !location.is_empty())
         .unwrap_or_else(|| "<unknown>".to_string());
     let thread = std::thread::current();
     serde_json::json!({
         "runId": run_id(),
         "timeMs": time_ms,
         "panic": {
-            "message": message,
+            "message": recorded_panic_message(message),
             "location": location,
-            "thread": thread.name().unwrap_or("<unnamed>"),
+            "thread": thread
+                .name()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("<unnamed>"),
         },
         "sessionId": context.map(|c| c.session_id.as_str()),
         "workspace": context.map(|c| c.workspace.as_str()),
     })
+}
+
+/// panic 消息落盘的字符上限。`unwrap()` / `expect()` 会把错误值的 Debug 整个
+/// 格式进消息，带响应体的错误能让它涨到很大；横幅只显示一行，文件里也不
+/// 需要全文。
+const MAX_PANIC_MESSAGE_CHARS: usize = 4096;
+
+/// 空消息的占位。`panic!("")` 这类 panic 的源码位置仍然有用，不该因为消息
+/// 为空就整条丢掉；占位文案说明消息原本是空的，不是编造出来的原因。
+const EMPTY_PANIC_MESSAGE: &str = "(empty panic message)";
+
+/// hook 写进记录的消息：空的换成占位，过长的截断并注明原始字符数。
+/// 按字符（不是字节）截，不会切坏 UTF-8。
+fn recorded_panic_message(message: String) -> String {
+    let message = message.trim();
+    if message.is_empty() {
+        return EMPTY_PANIC_MESSAGE.to_string();
+    }
+    let total = message.chars().count();
+    if total <= MAX_PANIC_MESSAGE_CHARS {
+        return message.to_string();
+    }
+    let mut clipped: String = message.chars().take(MAX_PANIC_MESSAGE_CHARS).collect();
+    clipped.push_str(&format!("…[truncated: {total} chars]"));
+    clipped
 }
 
 fn epoch_ms() -> u64 {
@@ -237,6 +272,10 @@ fn epoch_ms() -> u64 {
 /// panic 记录落盘——刻意**自包含**，不走 `write_config_atomic`：这是进程的
 /// 临终路径，不能依赖一个会被别的改动加上锁或别的语义的通用函数。写临时
 /// 文件再改名，读的一方永远看不到半截记录。
+///
+/// 目标已存在时整体替换（Windows 上 `rename` 即带 REPLACE_EXISTING 的
+/// `MoveFileExW`）。「恢复会话」不清旧记录，所以同一次安装里的下一次 panic
+/// 必须盖得住它——盖不住，磁盘上还是旧的运行标识，横幅就退回"异常退出"。
 fn write_panic_detail_at(path: &Path, record: &serde_json::Value) -> Result<(), String> {
     let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
     std::fs::write(&tmp, record.to_string()).map_err(|e| format!("写入 panic 诊断失败: {e}"))?;
@@ -396,7 +435,11 @@ mod test_support {
         }
     }
 
-    /// 作用域结束（含断言失败引发的 unwind）时恢复原 hook。
+    /// 作用域结束时恢复原 hook——但**正在 panic 的线程除外**：std 禁止在 panic
+    /// 展开中修改 hook（会以 "cannot modify the panic hook from a panicking
+    /// thread" 再 panic 一次）。展开途中二次 panic 会 abort 掉整个测试进程，
+    /// 失败名单都来不及打印。所以测试失败时宁可泄漏这个 hook，让那条测试
+    /// 作为普通失败被报告出来。
     pub(super) struct RestoreHook(Option<Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>>);
 
     impl RestoreHook {
@@ -409,6 +452,9 @@ mod test_support {
 
     impl Drop for RestoreHook {
         fn drop(&mut self) {
+            if std::thread::panicking() {
+                return;
+            }
             if let Some(hook) = self.0.take() {
                 std::panic::set_hook(hook);
             }
@@ -428,6 +474,22 @@ mod test_support {
 
     pub(super) fn read_json(path: &Path) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
         Ok(serde_json::from_str(&std::fs::read_to_string(path)?)?)
+    }
+
+    /// 断言记录里的源码位置指向本文件且带行列号。路径前缀随编译方式而变
+    /// （可能是绝对路径），所以从右边找文件名，不能用 starts_with。
+    pub(super) fn assert_panic_site(location: &str) {
+        let (_, line_column) = location
+            .rsplit_once("crash_recovery.rs:")
+            .unwrap_or_else(|| panic!("location must name this file, got {location}"));
+        assert!(
+            !line_column.is_empty()
+                && line_column.split_once(':').is_some_and(|(l, c)| {
+                    !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())
+                        && !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())
+                }),
+            "location must end in line:column, got {location}"
+        );
     }
 
     /// 在名为 `acp-agent-worker` 的线程上真实 panic，穿过**生产** hook 闭包，
@@ -462,9 +524,27 @@ mod test_support {
             .expect("the hook blocked: the panicking thread never finished")
     }
 
+    /// 同上，但按条件认领记录——截断后的消息没法用相等来比。
+    pub(super) fn panic_through_hook_if(
+        dir: &Path,
+        is_expected: impl Fn(&str) -> bool,
+        provoke: impl Fn() + Send + Clone + 'static,
+    ) -> serde_json::Value {
+        try_panic_through_hook_if(dir, is_expected, provoke)
+            .expect("the hook blocked: the panicking thread never finished")
+    }
+
     pub(super) fn try_panic_through_hook_with(
         dir: &Path,
         expected: &str,
+        provoke: impl Fn() + Send + Clone + 'static,
+    ) -> Option<serde_json::Value> {
+        try_panic_through_hook_if(dir, |message| message == expected, provoke)
+    }
+
+    pub(super) fn try_panic_through_hook_if(
+        dir: &Path,
+        is_expected: impl Fn(&str) -> bool,
         provoke: impl Fn() + Send + Clone + 'static,
     ) -> Option<serde_json::Value> {
         let _serial = serial();
@@ -492,7 +572,8 @@ mod test_support {
             };
             assert!(panicked, "catch_unwind must observe the panic");
             if let Ok(record) = read_json(&path) {
-                if record["panic"]["message"] == expected {
+                let message = record["panic"]["message"].as_str().unwrap_or_default();
+                if is_expected(message) {
                     return Some(record);
                 }
             }
@@ -507,8 +588,8 @@ mod test_support {
 #[cfg(test)]
 mod panic_hook_tests {
     use super::test_support::{
-        ClearContext, RestoreHook, panic_through_hook, panic_through_hook_with, read_json, serial,
-        try_panic_through_hook,
+        ClearContext, RestoreHook, assert_panic_site, panic_through_hook, panic_through_hook_if,
+        panic_through_hook_with, read_json, serial, try_panic_through_hook,
     };
     use super::*;
 
@@ -523,17 +604,7 @@ mod panic_hook_tests {
         assert_eq!(panic["message"], "capacity overflow");
         assert_eq!(panic["thread"], "acp-agent-worker");
         let location = panic["location"].as_str().unwrap();
-        let (_, line_column) = location
-            .rsplit_once("crash_recovery.rs:")
-            .unwrap_or_else(|| panic!("location must name this file, got {location}"));
-        assert!(
-            !line_column.is_empty()
-                && line_column.split_once(':').is_some_and(|(l, c)| {
-                    !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())
-                        && !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit())
-                }),
-            "location must end in line:column, got {location}"
-        );
+        assert_panic_site(location);
         assert!(record["timeMs"].as_u64().is_some_and(|ms| ms > 0));
         assert_eq!(record["runId"], run_id());
         // 落盘不留临时文件。
@@ -550,6 +621,51 @@ mod panic_hook_tests {
         });
 
         assert_eq!(record["panic"]["message"], "static payload");
+    }
+
+    // 评审 P2-2：空消息不是原因。`panic!("")` 的源码位置仍然有用，所以写入端
+    // 用占位文案顶上——既不让"崩溃原因：: "进横幅，也不整条丢掉。
+    #[test]
+    fn hook_never_records_an_empty_panic_message() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+
+        // 夹具按"消息逐字相等"认领记录，所以这里同时断言了落盘的就是占位文案。
+        let blank = panic_through_hook_with(dir.path(), EMPTY_PANIC_MESSAGE, || panic!(""));
+        let spaces = panic_through_hook_with(dir.path(), EMPTY_PANIC_MESSAGE, || panic!("   "));
+
+        for record in [&blank, &spaces] {
+            let location = record["panic"]["location"].as_str().unwrap();
+            assert_panic_site(location);
+        }
+    }
+
+    // 评审 P2-3：`unwrap()` 会把错误值的 Debug 整个格式进消息，可能很大。落盘前
+    // 按字符截断并注明原始字符数；短消息原样保留（正对照是本模块其余测试，
+    // 它们都断言消息逐字相等）。用多字节字符，顺带证明不是按字节截的。
+    #[test]
+    fn hook_clips_an_oversized_panic_message_and_says_so() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let oversized = "错".repeat(10_000);
+
+        let record = panic_through_hook_if(
+            dir.path(),
+            |message| message.contains("truncated"),
+            {
+                let oversized = oversized.clone();
+                move || panic!("{oversized}")
+            },
+        );
+
+        let message = record["panic"]["message"].as_str().unwrap();
+        assert!(message.starts_with(&"错".repeat(MAX_PANIC_MESSAGE_CHARS)));
+        let tail: String = message.chars().rev().take(32).collect::<Vec<_>>().into_iter().rev().collect();
+        assert!(
+            message.ends_with("…[truncated: 10000 chars]"),
+            "tail: {tail}"
+        );
+        assert!(message.chars().count() < MAX_PANIC_MESSAGE_CHARS + 32);
     }
 
     // 反方向：没有活跃会话时不得编造归属。正对照是下一条——同一个 hook
@@ -619,6 +735,25 @@ mod panic_hook_tests {
         assert!(outcome.is_err(), "the panic must still reach catch_unwind");
         assert!(!missing.exists());
         assert!(read_json(&missing).is_err());
+    }
+
+    /// 夹具自检：持着 RestoreHook 时断言失败，必须是一次普通的测试失败，不能
+    /// 是进程 abort。第一版夹具在 Drop 里无条件 set_hook，而 std 禁止在 panic
+    /// 展开中改 hook——任何一条 hook 测试失败都会带走整个测试进程。这里把那条
+    /// 展开路径真实走一遍：能走到下面的断言，就说明展开途中没有二次 panic。
+    #[test]
+    fn a_failing_hook_test_is_reported_instead_of_aborting_the_process() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+
+        let escaped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _restore = RestoreHook::install_to(dir.path().join("panic.json"));
+            panic!("harness self-check");
+        }));
+
+        assert!(escaped.is_err(), "the panic must reach catch_unwind");
+        // 展开中守卫按设计没有恢复 hook；现在线程不再 panic，把它换掉。
+        std::panic::take_hook();
     }
 }
 
@@ -697,8 +832,9 @@ mod marker_panic_binding_tests {
         drop(dir);
     }
 
-    // 读不懂的、字段不全的记录同样不附：触发条件是"同一次运行且字段齐全"，
-    // 不是"文件存在就附"。正对照是本模块第一条测试。
+    // 读不懂的、字段不全的、字段为空的记录同样不附：触发条件是"同一次运行
+    // 且三个字段都是非空字符串"，不是"文件存在就附"。正对照是本模块第一条
+    // 测试。空串那三行是评审 P2-2：放进去，横幅上就是一行"崩溃原因：: "。
     #[test]
     fn unreadable_or_incomplete_records_are_not_attached() {
         let bodies = [
@@ -706,6 +842,9 @@ mod marker_panic_binding_tests {
             r#"{"runId":"run-a"}"#,
             r#"{"runId":"run-a","panic":{"message":"m","location":"l"}}"#,
             r#"{"runId":7,"panic":{"message":"m","location":"l","thread":"t"}}"#,
+            r#"{"runId":"run-a","panic":{"message":"","location":"l","thread":"t"}}"#,
+            r#"{"runId":"run-a","panic":{"message":"m","location":"","thread":"t"}}"#,
+            r#"{"runId":"run-a","panic":{"message":"m","location":"l","thread":"   "}}"#,
         ];
         for body in bodies {
             let (_dir, marker, record) = files();
@@ -734,6 +873,39 @@ mod marker_panic_binding_tests {
         write(&record, &panic_record_file("run-a"));
         assert!(load_dirty_marker(&marker, &record).is_none());
         drop(dir);
+    }
+
+    // 评审 P2-1："恢复会话"不清 panic 记录，所以同一次安装里的下一次 panic 必须
+    // 盖得住旧文件——盖不住，磁盘上还是旧的运行标识，横幅就退回"异常退出"，
+    // 这正是运行标识绑定所依赖的那条路径。此前每个测试都写进空目录。先放
+    // 一条旧记录，再让生产 hook 写，读回磁盘终态必须是新消息。
+    #[test]
+    fn a_new_panic_replaces_the_record_an_earlier_run_left_behind() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("panic.json");
+        write(&record, &panic_record_file("run-old"));
+        let markers = tempfile::tempdir().unwrap();
+        let marker = markers.path().join("marker.json");
+
+        let produced = panic_through_hook(dir.path(), "second crash");
+        write_marker_at(&marker, "s1", "D:/repo", false).unwrap();
+
+        let on_disk = read_json(&record).unwrap();
+        assert_eq!(produced["panic"]["message"], "second crash");
+        assert_eq!(
+            on_disk["panic"]["message"], "second crash",
+            "the stale record must be replaced, not left in place"
+        );
+        assert_eq!(on_disk["runId"], run_id());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).unwrap().count(),
+            1,
+            "replacing must not leave the temp file behind"
+        );
+        // 横幅读到的是新原因，而不是被旧记录顶掉之后退回"异常退出"。
+        let info = load_dirty_marker(&marker, &record).unwrap();
+        assert_eq!(info["panic"]["message"], "second crash");
     }
 
     #[test]
