@@ -238,7 +238,7 @@ impl AgentState {
     fn next_turn_id(&self) -> Result<String, String> {
         let ordinal = self
             .next_turn_id
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current.checked_add(1)
             })
             .map_err(|_| "execution turn id exhausted".to_string())?;
