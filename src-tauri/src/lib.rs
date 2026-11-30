@@ -126,6 +126,10 @@ pub fn run() {
     // 最早处：若本进程是解析 worker，跑完即退出，绝不建应用 Job、不起
     // tauri、不碰任何应用状态。它是个哑管道（work_parse_worker 文件头）。
     work_parse_worker::run_as_worker_if_requested();
+    // panic hook 装在 worker 分流**之后**（解析 worker 是哑管道，不碰应用
+    // 状态），又装在其余应用代码**之前**：发布构建 panic = "abort"，hook 是
+    // abort 前把诊断落盘的最后机会（crash_recovery.rs）。
+    crash_recovery::install_panic_hook();
     #[cfg(windows)]
     setup_job_object();
     // 引擎的 worktree DB（xai-fast-worktree::resolve_grok_home）只认
